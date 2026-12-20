@@ -201,6 +201,9 @@ sealed partial class ProtonScript
         ["( ( \"disablenvapi\" not in g_session . compat_config or \"forcenvapi\" in g_session . compat_config ) and g_proton . host_pe_arch != \"aarch64-windows\" )"] =
             s => RuntimeInformation.OSArchitecture == Architecture.X64 ? s.Nvapi() : null,
         ["\"dxvkd3d8\" in g_session . compat_config"] = _ => "False",
+        // GE-Proton 11-14 and later: d8vk is the default, off only with wined3d or nod8vk (PROTON_NO_D8VK), neither of which
+        // a compile's run has
+        ["not use_wined3d and \"nod8vk\" not in g_session . compat_config"] = _ => "True",
     };
 
     /// <summary>use_nvapi for a compile's run. Proton Experimental's and GE-Proton's init_session add disablenvapi when
