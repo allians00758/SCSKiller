@@ -1,0 +1,61 @@
+# SDH fork (allians00758/SCSKiller): a tag v<upstream>-internal.sdh.<n> builds exactly as the upstream public repo's
+# release does (build.yml: Windows proxy and app on windows-2025, then the Linux package and AppImage on Ubuntu), then
+# publishes a GitHub Release with the Linux files, marked latest: SDH ShaderWarm downloads
+# releases/latest/download/SCSKiller-x86_64.AppImage and checks it against SHA256SUMS-linux.txt.
+#
+# The internal label: pack-linux.sh takes only stable, beta, alpha or internal as the channel; an internal build has no
+# Patreon gate and never installs an update by itself, so the fork's AppImage isn't replaced by the upstream's. The
+# upstream's release.yml skips -internal tags.
+name: sdh-release
+
+on:
+  push:
+    tags: ['v*-internal.sdh.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          fetch-depth: 50
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c   # v8.0.1
+        with:
+          name: SCSKiller-linux
+          path: release-linux
+
+      - name: Check the Linux files against the sums
+        run: (cd release-linux && sha256sum -c --strict SHA256SUMS-linux.txt)
+
+      - name: Release notes (SDH-CHANGES.md and the fork's commits)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "SCSKiller ${TAG#v} — сборка SDH на основе SCSKiller ${TAG%%-internal*} (BlueHeisenberg/SCSKiller)."
+            echo
+            [ -f SDH-CHANGES.md ] && cat SDH-CHANGES.md && echo
+            echo "Коммиты форка:"
+            git log --format='- %s' "$(git log --format=%H --grep='^SCSKiller v' -1)"..HEAD
+          } > notes.md
+          cat notes.md
+
+      - name: Release (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" release-linux/* --verify-tag --latest \
+            --title "SCSKiller ${TAG#v}" --notes-file notes.md
