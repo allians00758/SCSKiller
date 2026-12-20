@@ -2081,6 +2081,65 @@ static bool uses_shared(size_t j, size_t nrec) {
     return false;
 }
 
+// Shaders the driver hangs on (SDH fork). A driver can hang compiling one shader: then every PSO that uses it hangs, each
+// alone too, and each costs the stuck limit (Resonance on RADV: dozens of PSOs over one shader, a minute each, again in
+// every compile). The shaders two hung PSOs share, less those of any PSO this process created, are a hang set: a PSO that
+// uses all of one is skipped for this compile and remembered like a hung one (culprit), without calling the driver. The
+// whole shared set, not each shader, as g_shared: a bad shader's partner isn't skipped, and a set loses each shader a
+// created PSO uses (a vertex shader many PSOs share then stops counting once one of them is created).
+static std::mutex g_hang_mx;
+static std::vector<std::vector<Hash>> g_hang_items;   // the shaders of each PSO that hung (or crashed/hung in an earlier compile)
+static std::vector<std::vector<Hash>> g_hang_sets;    // hang sets, each sorted
+static HashSet g_made_shaders;                        // the shaders of the PSOs this process created
+static std::atomic<bool> g_hang_any{false};
+static std::atomic<uint64_t> g_hang_inferred;
+static size_t g_hang_said;
+
+static std::string shown_hashes(const std::vector<Hash>& set) {
+    std::string out;
+    for (auto& h : set) out += (out.empty() ? "" : ",") + std::string(hex(h).data());
+    return out;
+}
+
+static void note_hung(size_t j, size_t nrec) {
+    auto s = item_shaders(j, nrec);
+    if (s.empty()) return;
+    std::lock_guard l(g_hang_mx);
+    for (auto& o : g_hang_items) {
+        std::vector<Hash> both;
+        std::set_intersection(o.begin(), o.end(), s.begin(), s.end(), std::back_inserter(both));
+        std::erase_if(both, [](const Hash& h) { return g_made_shaders.count(h) > 0; });
+        if (both.empty() || std::find(g_hang_sets.begin(), g_hang_sets.end(), both) != g_hang_sets.end()) continue;
+        if (++g_hang_said <= 8)
+            logf("warm: PSOs that use shaders %s are skipped for this compile: two PSOs that hung the driver share them", shown_hashes(both).c_str());
+        g_hang_sets.push_back(std::move(both));
+    }
+    g_hang_items.push_back(std::move(s));
+    g_hang_any = !g_hang_sets.empty();
+}
+
+static bool hang_suspect(size_t j, size_t nrec) {
+    if (!g_hang_any) return false;
+    auto s = item_shaders(j, nrec);
+    if (s.empty()) return false;
+    std::lock_guard l(g_hang_mx);
+    for (auto& set : g_hang_sets)
+        if (std::includes(s.begin(), s.end(), set.begin(), set.end())) return true;
+    return false;
+}
+
+static void note_made(size_t j, size_t nrec) {
+    auto s = item_shaders(j, nrec);
+    if (s.empty()) return;
+    std::lock_guard l(g_hang_mx);
+    bool fresh = false;
+    for (auto& h : s) fresh |= g_made_shaders.insert(h).second;
+    if (!fresh || g_hang_sets.empty()) return;
+    for (auto& set : g_hang_sets) std::erase_if(set, [](const Hash& h) { return g_made_shaders.count(h) > 0; });
+    std::erase_if(g_hang_sets, [](const std::vector<Hash>& set) { return set.empty(); });
+    g_hang_any = !g_hang_sets.empty();
+}
+
 // nv: a plan item's NVAPI state (an 'N' on its 'P'); a record's own is looked up here.
 static int replay(size_t j, const Rec& rec, const Override* ovr = nullptr, const NvExt* nv = nullptr) {
     if (rec.tag == 'R' || rec.tag == 'A') {
@@ -2099,6 +2158,7 @@ static int replay(size_t j, const Rec& rec, const Override* ovr = nullptr, const
         return SUCCEEDED(s.hr) ? 1 : 0;
     }
     if (!g_shared.empty() && (ovr || j >= g_main_recs) && uses_shared(j, g_recs.size())) return ++g_shared_skipped, 2;
+    if (g_hang_any && hang_suspect(j, g_recs.size())) return culprit(j), ++g_hang_inferred, 2;  // SDH: a hang set's PSO
 #ifdef SCSK_TEST_HOOKS
     if (g_fault_shader != kZero && (ovr || j >= g_main_recs))
         if (auto sh = item_shaders(j, g_recs.size()); std::binary_search(sh.begin(), sh.end(), g_fault_shader)) TerminateProcess(GetCurrentProcess(), 3);
@@ -2143,6 +2203,7 @@ static int replay(size_t j, const Rec& rec, const Override* ovr = nullptr, const
         else sprintf_s(what, "%s '%c' (%s) hr=0x%08x", ovr ? "plan item on" : "replay of", rec.tag, kind, (unsigned)hr), note_rejected(j, rec.tag, hr);
         note_fail(j, what);
     }
+    if (SUCCEEDED(hr)) note_made(j, g_recs.size());
     return SUCCEEDED(hr) ? 1 : 0;
 }
 
@@ -2685,6 +2746,8 @@ static void warm_main() {
             if (k < nrec && g_so[k]) std::call_once(g_so[k]->once, [&] { g_so[k]->hr = E_FAIL, g_so[k]->why = "it crashed or hung this driver in an earlier compile", g_so[k]->skipped = g_so[k]->known = g_so[k]->done = true; });
         if (!g_crash_keys.empty()) logf("warm: %zu items skipped: they removed the device in an earlier run", g_crash.size());
         if (!g_known_keys.empty()) logf("warm: %zu items skipped: they crashed or hung this driver in an earlier compile", g_known_items.size());
+        for (size_t k : g_known_items)  // SDH: their shaders seed the hang sets
+            if (!is_so(k, nrec)) note_hung(k, nrec);
     }
     wchar_t fault[32] = {};  // SCSKILLER_WARM_FAULT (development): see g_fault_item
     if (env(L"SCSKILLER_WARM_FAULT", fault)) {
@@ -2769,6 +2832,13 @@ static void warm_main() {
         size_t k = g_alone[alone_at];
         if (k < first || k >= n12 || g_crash.count(k) || other_pass(k)) continue;
         while (g_state == PAUSE) Sleep(50);
+        if (!is_so(k, nrec) && hang_suspect(k, nrec)) {  // SDH: it would hang like the others: no stuck limit to wait out
+            culprit(k), ++g_hang_inferred, ++g_work;
+            g_alone_skip += (g_alone_skip.empty() ? "" : ",") + std::to_string(k);
+            g_item_state[k] = 5;  // counted when a worker takes it
+            logf("warm: item %zu, to be created alone, uses shaders PSOs hung the driver on: skipped for this compile, later runs on this driver skip it", k);
+            continue;
+        }
         if (!pace_losses()) break;
         g_item_state[k] = kItemInFlight;
         const double at_mb = private_mb();  // before its thread starts: all of its growth counts
@@ -2809,7 +2879,7 @@ static void warm_main() {
             if (so && (a->so.seg.load().since || !g_rt_off)) rt_stop("a state object create hung alone", k, a->so.creating == creating ? creating : kNoBlame);
             // a PSO stuck behind a poisoned driver or a removed device is its victim: left for a new process
             const bool fatal = so ? g_rt_fatal == k : !g_rt_off && !removed();
-            if (fatal && !so && !hog) culprit(k);  // the PC's memory, not this driver: later compiles create it again
+            if (fatal && !so && !hog) culprit(k), note_hung(k, nrec);  // the PC's memory, not this driver: later compiles create it again
             if (fatal) g_alone_skip += (g_alone_skip.empty() ? "" : ",") + std::to_string(k);
             g_item_state[k] = fatal ? kItemInFlight : g_removed ? 4 : 3;  // 5 once no later item is alone with it (a death names no item then)
             ++g_work;  // the app's stall watchdog sees the alone items move
@@ -2967,7 +3037,7 @@ static void warm_main() {
                      !so ? "a PSO" : call ? "a state object" : "a state object waiting on one it builds on", (now - since) / 1000,
                      fatal ? "is skipped for this compile" : "is left for a new process");
                 if (fatal) g_warm_skipped++;
-                if (fatal && !so) g_hung_items.push_back(j);  // a state object's is named by rt_stop
+                if (fatal && !so) g_hung_items.push_back(j), note_hung(j, nrec);  // a state object's is named by rt_stop
                 if (g_hung_items.size() > 8 && !g_hung.exchange(true)) logf("warm: %zu PSOs hung: a new process goes on, creating each alone first", g_hung_items.size());
                 g_item_state[j] = fatal ? 5 : g_removed ? 4 : 3;
                 g_abandoned12 = true;
@@ -3211,6 +3281,7 @@ static void warm_main() {
     if (g_roundtrip) logf("warm: round trip: %llu same, %llu differ", g_roundtrip_ok.load(), g_roundtrip_bad.load());
     logf("warm: peak private memory %.0f MB (budget %s), %d of %d workers allowed at the end", std::max(peak_mb, private_mb()),
          g_mem_mb ? (std::to_string(g_mem_mb) + " MB").c_str() : "none", g_allowed.load(), g_threads);
+    if (g_hang_inferred) logf("warm: %llu PSOs skipped: they use shaders other PSOs hung the driver on (SDH)", g_hang_inferred.load());
     if (g_shared_skipped) logf("warm: %llu generated items skipped: they use shaders that ended the process alone", g_shared_skipped.load());
     logf("warm: done ok=%llu fail=%llu skipped=%llu skipped-this-compile=%llu%s in %.1f s. Quit the game normally so the driver flushes its cache.", g_warm_ok.load(),
          g_warm_fail.load(), g_warm_crash.load(), g_warm_skipped.load(), g_pass_of.empty() ? "" : (" (pass " + std::to_string(g_pass) + ", " + std::to_string(g_warm_other.load()) + " items of other passes)").c_str(),
