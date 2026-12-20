@@ -56,6 +56,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+        # A release made in GitHub's web form creates its tag (and this run) itself, as a pre-release: its files and notes
+        # are put there, and it becomes the latest
         run: |
-          gh release create "$TAG" release-linux/* --verify-tag --latest \
-            --title "SCSKiller ${TAG#v}" --notes-file notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-linux/* --clobber
+            gh release edit "$TAG" --prerelease=false --latest --title "SCSKiller ${TAG#v}" --notes-file notes.md
+          else
+            gh release create "$TAG" release-linux/* --verify-tag --latest \
+              --title "SCSKiller ${TAG#v}" --notes-file notes.md
+          fi
