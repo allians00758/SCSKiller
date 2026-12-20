@@ -2749,6 +2749,8 @@ static void warm_main() {
         for (size_t k : g_known_items)  // SDH: their shaders seed the hang sets
             if (!is_so(k, nrec)) note_hung(k, nrec);
     }
+    for (size_t k : g_skip)  // SDH: and those an earlier process of this compile skipped (hung alone or in a mass hang)
+        if (k < n12 && !is_so(k, nrec)) note_hung(k, nrec);
     wchar_t fault[32] = {};  // SCSKILLER_WARM_FAULT (development): see g_fault_item
     if (env(L"SCSKILLER_WARM_FAULT", fault)) {
         const wchar_t* hold = wcsstr(fault, L"hold");
@@ -3058,8 +3060,13 @@ static void warm_main() {
         if (g_rt_off || g_removed || g_state == STOP || g_hung) {
             if (size_t k = g_faulted; k != SIZE_MAX) g_item_state[k] = 4;  // a worker the supervisor abandoned on it never writes its state
             const bool mass = g_hung && !g_rt_off && !g_removed && g_state != STOP;
+            // SDH: a mass hang's items are skipped and remembered (culprits, the next process's --skip), not created alone
+            // first: each alone costs the stuck limit and, a shader hang, hangs again (Resonance on RADV: 16 minutes of it)
             if (mass)
-                for (size_t j : g_hung_items) g_item_state[j] = 4;  // not created: the retry creates them alone first
+                for (size_t j : g_hung_items) {
+                    g_item_state[j] = 5;
+                    g_alone_skip += (g_alone_skip.empty() ? "" : ",") + std::to_string(j);
+                }
             size_t from = first;
             while (from < n12 && finished(g_item_state[from])) ++from;
             if (from < n12 || (g_mem_stop && from < n)) {  // a memory stop after the last PSO: the D3D11 items in a new process
@@ -3067,7 +3074,7 @@ static void warm_main() {
                 g_retry_skipped = std::count(g_item_state.begin() + first, g_item_state.begin() + from, 5);
                 for (size_t j = first; j < from; ++j) g_retry_known += g_item_state[j] == 5 && known_skip(j, nrec);
                 g_retry_from = from;
-                if (mass) g_alone_next = g_hung_items;
+                if (mass) {}  // SDH: skipped above, nothing created alone
                 else if (blamed_alone != SIZE_MAX) {
                     g_blamed = {blamed_alone};
                     for (size_t i = alone_at + 1; i < g_alone.size(); ++i)
@@ -3236,7 +3243,7 @@ static void warm_main() {
     for (size_t j : g_alone_next) g_alone_json += (g_alone_json.empty() ? "" : ",") + std::to_string(j);
     {
         std::lock_guard l(g_culprit_mx);
-        if (!g_hung) g_culprits.insert(g_culprits.end(), g_hung_items.begin(), g_hung_items.end());
+        g_culprits.insert(g_culprits.end(), g_hung_items.begin(), g_hung_items.end());  // SDH: a mass hang's too (skipped, not retried alone)
         for (size_t j : g_culprits)
             if (j < n) g_culprit_json += (g_culprit_json.empty() ? "\"" : ",\"") + std::string(hex(j < n12 ? key(j) : key11(j - n12)).data()) + "\"";
     }
